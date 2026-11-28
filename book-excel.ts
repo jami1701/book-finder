@@ -1,83 +1,122 @@
-interface BookDetails {
-  title?: string;
-  authors?: string[];
-  description?: string;
+interface OpenLibraryBook {
+    key: string;
+    isbn?: string[];
+    title?: string;
+    author_name?: string[];
 }
 
-interface BooksResponse {
-  items?: { volumeInfo?: BookDetails }[];
+interface OpenLibrarySearch {
+    docs: OpenLibraryBook[];
 }
 
-async function main(workbook: ExcelScript.Workbook, apiKey: string = "") {
-  const sheet = workbook.getActiveWorksheet();
-  const used = sheet.getUsedRange(true);
-  const lastRow = used ? used.getRowIndex() + used.getRowCount() : 0;
-  if (lastRow < 2) {
-    console.log("Enter ISBNs in column A, starting on row 2.");
-    return;
-  }
-
-  const rows = sheet.getRangeByIndexes(1, 0, lastRow - 1, 2).getValues();
-  let updated = 0;
-  let unresolved = 0;
-
-  for (let index = 0; index < rows.length; index++) {
-    const [rawIsbn, title] = rows[index];
-    if (rawIsbn === "" || title !== "") continue;
-
-    const row = index + 2;
-    const isbn = String(rawIsbn).replace(/[\s-]/g, "").toUpperCase();
-    if (!/^(?:\d{9}[\dX]|\d{13})$/.test(isbn)) {
-      console.log(`Row ${row}: Enter a 10- or 13-character ISBN. Format column A as Text before pasting ISBNs with leading zeros.`);
-      unresolved++;
-      continue;
-    }
-
-    let book: BookDetails | undefined;
-    try {
-      book = await findBook("isbn:" + isbn, apiKey);
-      if (!book) book = await findBook(isbn, apiKey);
-    } catch (error) {
-      console.log(`Row ${row}: ${error instanceof Error ? error.message : "Lookup failed."}`);
-    }
-
-    if (!book) {
-      unresolved++;
-      continue;
-    }
-
-    // Recheck the inputs in case someone edited or moved the row during the lookup.
-    const [currentIsbn, currentTitle] = sheet.getRange(`A${row}:B${row}`).getValues()[0];
-    if (currentIsbn !== rawIsbn || currentTitle !== "") continue;
-
-    const output = [
-      book.title || "Unknown Title",
-      book.authors?.join(", ") || "Unknown Author",
-      book.description?.slice(0, 500) || "No description."
-    ];
-    // Keep any leading formula characters from the API as literal text.
-    sheet.getRange(`B${row}:D${row}`).setValues([
-      output.map(value => /^[=+\-@]/.test(value) ? "'" + value : value)
-    ]);
-    updated++;
-  }
-
-  console.log(`Updated ${updated} row(s). ${unresolved} ISBN(s) could not be filled.`);
+interface OpenLibraryWork {
+    description?: string | { value?: string };
 }
 
-async function findBook(query: string, apiKey: string): Promise<BookDetails | undefined> {
-  const key = apiKey.trim();
-  const url = "https://www.googleapis.com/books/v1/volumes?q=" + encodeURIComponent(query)
-    + (key ? "&key=" + encodeURIComponent(key) : "");
-  let response: Response;
-  try {
-    response = await fetch(url);
-  } catch {
-    throw new Error("Could not connect to Google Books.");
-  }
-  if (!response.ok) {
-    throw new Error(`Google Books returned HTTP ${response.status}.`);
-  }
-  const result: BooksResponse = await response.json();
-  return result.items?.[0]?.volumeInfo;
+async function main(workbook: ExcelScript.Workbook) {
+    const sheet = workbook.getActiveWorksheet();
+    const used = sheet.getUsedRange(true);
+    const lastRow = used ? used.getRowIndex() + used.getRowCount() : 0;
+    if (lastRow < 2) {
+        console.log("Enter ISBNs in column A, starting on row 2.");
+        return;
+    }
+
+    const rows = sheet.getRangeByIndexes(1, 0, lastRow - 1, 2).getValues();
+    const pending = new Map<string, number[]>();
+    let unresolved = 0;
+    for (let index = 0; index < rows.length; index++) {
+        const [rawIsbn, title] = rows[index];
+        if (rawIsbn === "" || title !== "") continue;
+
+        const isbn = String(rawIsbn).replace(/[\s-]/g, "").toUpperCase();
+        if (!/^(?:\d{9}[\dX]|\d{13})$/.test(isbn)) {
+            console.log(`Row ${index + 2}: Enter a 10- or 13-character ISBN.`);
+            unresolved++;
+            continue;
+        }
+
+        const matchingRows = pending.get(isbn) ?? [];
+        matchingRows.push(index);
+        pending.set(isbn, matchingRows);
+    }
+
+    const isbns = Array.from(pending.keys());
+    const descriptions = new Map<string, string>();
+    let updated = 0;
+    let descriptionsUnavailable = false;
+
+    for (let offset = 0; offset < isbns.length; offset += 20) {
+        const batch = isbns.slice(offset, offset + 20);
+        const query = encodeURIComponent("isbn:(" + batch.join(" OR ") + ")");
+        let search: OpenLibrarySearch;
+        try {
+            const response = await openLibraryRequest(
+                "/search.json?q=" + query + "&fields=key,isbn,title,author_name&limit=40"
+            );
+            search = await response.json();
+        } catch (error) {
+            console.log(`Search stopped after updating ${updated} row(s). ${String(error)}`);
+            return;
+        }
+
+        const matches = new Map<string, OpenLibraryBook>();
+        for (const book of search.docs) {
+            if (!book.title) continue;
+            for (const isbn of book.isbn ?? []) {
+                if (pending.has(isbn) && !matches.has(isbn)) matches.set(isbn, book);
+            }
+        }
+
+        for (const isbn of batch) {
+            const indexes = pending.get(isbn) ?? [];
+            const book = matches.get(isbn);
+            if (!book || !book.title) {
+                unresolved += indexes.length;
+                continue;
+            }
+
+            // Open Library may return a bare work ID or a /works/ path.
+            const workId = book.key.replace(/^\/works\//, "");
+            if (!descriptionsUnavailable && /^OL\d+W$/.test(workId) && !descriptions.has(workId)) {
+                try {
+                    const response = await openLibraryRequest("/works/" + workId + ".json");
+                    const work: OpenLibraryWork = await response.json();
+                    const description = typeof work.description === "string"
+                        ? work.description
+                        : work.description?.value ?? "";
+                    descriptions.set(workId, description.slice(0, 500));
+                } catch (error) {
+                    console.log(`Description lookup failed for ISBN ${isbn}. ${String(error)}`);
+                    descriptions.set(workId, "");
+                    descriptionsUnavailable = true;
+                }
+            }
+
+            const values = [book.title, book.author_name?.join(", ") ?? "", descriptions.get(workId) ?? ""];
+            const text = values.map(value => /^[=+\-@]/.test(value) ? "'" + value : value);
+            for (const index of indexes) {
+                const row = index + 2;
+                const [currentIsbn, currentTitle] = sheet.getRange(`A${row}:B${row}`).getValues()[0];
+                if (currentIsbn !== rows[index][0] || currentTitle !== "") continue;
+                sheet.getRange(`B${row}:D${row}`).setValues([text]);
+                updated++;
+            }
+        }
+    }
+
+    console.log(`Updated ${updated} row(s). ${unresolved} row(s) had an invalid or unmatched ISBN.`);
+}
+
+let nextRequestTime = 0;
+
+async function openLibraryRequest(path: string): Promise<Response> {
+    const delay = nextRequestTime - Date.now();
+    if (delay > 0) {
+        await new Promise<void>(resolve => { setTimeout(() => resolve(), delay); });
+    }
+    nextRequestTime = Date.now() + 1100;
+    const response = await fetch("https://openlibrary.org" + path);
+    if (!response.ok) throw new Error(`Open Library returned HTTP ${response.status}.`);
+    return response;
 }
