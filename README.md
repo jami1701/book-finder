@@ -17,3 +17,4 @@
 6. **Run the lookup.** Keep the worksheet with your ISBNs selected and click **Run** in the script pane. No API key is needed.
 
 7. **Check the results.** Titles appear in **B**, authors in **C**, and descriptions in **D** when available. The **Output** pane reports how many rows were updated. If you run the script again, it skips rows that already have a title.
+
